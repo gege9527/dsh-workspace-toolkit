@@ -1,6 +1,6 @@
 // Browser half of dsh-workspace-toolkit.
-// Workspace utility toolkit: open workspace path in file explorer, batch archive
-// sessions, and future file/session operations.
+// Workspace utility toolkit: copy workspace path, migrate workspaces, and
+// archived-session actions.
 // Injects items into each workspace row's ellipsis menu using DOM observation.
 
 window.__ModuleLoader__.load({
@@ -19,17 +19,8 @@ window.__ModuleLoader__.load({
       copyPath: isZh() ? '复制工作区路径' : 'Copy Workspace Path',
       copied: isZh() ? '已复制到剪贴板' : 'Copied to clipboard',
       copyFailed: isZh() ? '复制失败：' : 'Copy failed: ',
-      batchArchive: isZh() ? '批量归档会话…' : 'Batch Archive Sessions…',
-      batchArchiveTitle: isZh() ? '批量归档会话' : 'Batch Archive Sessions',
-      selectAll: isZh() ? '全选' : 'Select all',
-      archiveSelected: isZh() ? '归档所选' : 'Archive selected',
       cancel: isZh() ? '取消' : 'Cancel',
       close: isZh() ? '关闭' : 'Close',
-      noSessions: isZh() ? '该工作区下没有可归档的会话。' : 'No archivable sessions in this workspace.',
-      loading: isZh() ? '加载中…' : 'Loading…',
-      archiveFailed: isZh() ? '归档失败：' : 'Archive failed: ',
-      archivedCount: isZh() ? '已归档 {n} 个会话' : 'Archived {n} sessions',
-      selectedCount: isZh() ? '已选择 {n} 个' : '{n} selected',
       workspaceNotFound: isZh() ? '未找到该工作区，请重试。' : 'Workspace not found. Please try again.',
       attachmentOpenFailed: isZh() ? '无法打开该附件：' : 'Cannot open attachment: ',
       attachmentNotFound: isZh() ? '未找到该附件的存储路径。' : 'Attachment file not found.',
@@ -151,10 +142,6 @@ window.__ModuleLoader__.load({
     // Session cache populated from ctx.sessions.list
     // The session whose row menu is open (archived rows get a delete entry).
     var pendingSession = null
-    var sessionById = {}
-    var sessionIds = []
-    var sessionCurrent = null
-    var sessionPhase = 'idle'
 
     document.addEventListener('pointerdown', function (e) {
       var target = e.target
@@ -513,242 +500,9 @@ window.__ModuleLoader__.load({
       else bubble.parentElement.appendChild(toggle)
     }
 
-    // ---- Batch archive dialog ----
-    var archiveOverlay = null
-    var archivePanel = null
-
-    function formatTime(t) {
-      if (!t) return ''
-      var d = new Date(t)
-      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
-    }
-
     function template(fmt, vars) {
       return fmt.replace(/\{([^{}]+)\}/g, function (_, key) {
         return vars[key] !== undefined ? String(vars[key]) : ''
-      })
-    }
-
-    function closeArchiveDialog() {
-      if (archiveOverlay && archiveOverlay.parentNode) {
-        archiveOverlay.parentNode.removeChild(archiveOverlay)
-      }
-      archiveOverlay = null
-      archivePanel = null
-    }
-
-    function openArchiveDialog() {
-      closeArchiveDialog()
-      if (!pendingWorkspace || !pendingWorkspace.workspaceId) {
-        window.alert(LABELS.workspaceNotFound)
-        return
-      }
-      var item = findWorkspaceItemById(pendingWorkspace.workspaceId)
-      if (!item) {
-        window.alert(LABELS.workspaceNotFound)
-        return
-      }
-
-      var archivedSet = {}
-      for (var i = 0; i < archivedSessionIds.length; i++) archivedSet[archivedSessionIds[i]] = true
-
-      // 延迟读取 sessions 快照，避免菜单触发时因 inactive context 抛错。
-      // 注意：属性访问 ctx.sessions 本身也要包进 try —— inactive context 下会直接抛。
-      var sessionSnap = null
-      try {
-        var sessionsSvc = ctx && ctx.sessions
-        var sessionsList = sessionsSvc && sessionsSvc.list
-        if (sessionsList) sessionSnap = sessionsList.getSnapshot()
-      } catch (err) {
-        // inactive context 等情况下静默跳过
-      }
-      if (sessionSnap) {
-        sessionIds = sessionSnap.ids || []
-        sessionCurrent = sessionSnap.current || null
-        sessionById = sessionSnap.byId || {}
-        sessionPhase = sessionSnap.phase || 'idle'
-      }
-
-      var workspaceSessionIds = item.sessionIds || []
-      var candidates = []
-      for (var j = 0; j < workspaceSessionIds.length; j++) {
-        var sid = workspaceSessionIds[j]
-        var s = sessionById[sid]
-        if (!s) continue
-        if (s.blank) continue
-        if (archivedSet[sid]) continue
-        candidates.push({ id: sid, title: s.displayTitle || s.title || sid, updatedAt: s.updatedAt, running: s.running })
-      }
-
-      archiveOverlay = document.createElement('div')
-      archiveOverlay.className = 'dsh-batch-archive-overlay'
-      archivePanel = document.createElement('div')
-      archivePanel.className = 'dsh-batch-archive-panel'
-      archivePanel.setAttribute('role', 'dialog')
-      archivePanel.setAttribute('aria-modal', 'true')
-      archivePanel.setAttribute('aria-label', LABELS.batchArchiveTitle)
-
-      var header = document.createElement('div')
-      header.className = 'dsh-batch-archive-header'
-      var titleEl = document.createElement('div')
-      titleEl.className = 'dsh-batch-archive-title'
-      titleEl.textContent = LABELS.batchArchiveTitle + ' — ' + item.title
-      var closeBtn = document.createElement('button')
-      closeBtn.type = 'button'
-      closeBtn.className = 'dsh-batch-archive-close'
-      closeBtn.setAttribute('aria-label', LABELS.close)
-      closeBtn.textContent = '×'
-      closeBtn.addEventListener('click', closeArchiveDialog)
-      header.appendChild(titleEl)
-      header.appendChild(closeBtn)
-      archivePanel.appendChild(header)
-
-      var body = document.createElement('div')
-      body.className = 'dsh-batch-archive-body'
-
-      var selectedIds = []
-      var listContainer = null
-      var selectAllCheckbox = null
-      var statusEl = null
-      var archiveBtn = null
-
-      function updateState() {
-        if (statusEl) statusEl.textContent = template(LABELS.selectedCount, { n: selectedIds.length })
-        if (archiveBtn) archiveBtn.disabled = selectedIds.length === 0
-        if (selectAllCheckbox && listContainer) {
-          var boxes = listContainer.querySelectorAll('input[type="checkbox"][data-session-id]')
-          var allChecked = boxes.length > 0
-          for (var i = 0; i < boxes.length; i++) {
-            if (!boxes[i].checked) { allChecked = false; break }
-          }
-          selectAllCheckbox.checked = allChecked
-        }
-      }
-
-      if (candidates.length === 0) {
-        var emptyEl = document.createElement('div')
-        emptyEl.className = 'dsh-batch-archive-empty'
-        emptyEl.textContent = LABELS.noSessions
-        body.appendChild(emptyEl)
-      } else {
-        var toolbar = document.createElement('div')
-        toolbar.className = 'dsh-batch-archive-toolbar'
-        var selectAllLabel = document.createElement('label')
-        selectAllLabel.className = 'dsh-batch-archive-selectall'
-        selectAllCheckbox = document.createElement('input')
-        selectAllCheckbox.type = 'checkbox'
-        var selectAllText = document.createElement('span')
-        selectAllText.textContent = LABELS.selectAll
-        selectAllLabel.appendChild(selectAllCheckbox)
-        selectAllLabel.appendChild(selectAllText)
-        statusEl = document.createElement('span')
-        statusEl.className = 'dsh-batch-archive-status'
-        toolbar.appendChild(selectAllLabel)
-        toolbar.appendChild(statusEl)
-        body.appendChild(toolbar)
-
-        listContainer = document.createElement('div')
-        listContainer.className = 'dsh-batch-archive-list'
-        for (var c = 0; c < candidates.length; c++) {
-          (function (candidate) {
-            var row = document.createElement('label')
-            row.className = 'dsh-batch-archive-row'
-            if (candidate.running) row.className += ' dsh-batch-archive-running'
-            var checkbox = document.createElement('input')
-            checkbox.type = 'checkbox'
-            checkbox.setAttribute('data-session-id', candidate.id)
-            checkbox.addEventListener('change', function () {
-              var idx = selectedIds.indexOf(candidate.id)
-              if (checkbox.checked && idx === -1) selectedIds.push(candidate.id)
-              if (!checkbox.checked && idx !== -1) selectedIds.splice(idx, 1)
-              updateState()
-            })
-            var labelSpan = document.createElement('span')
-            labelSpan.className = 'dsh-batch-archive-name'
-            labelSpan.textContent = candidate.title
-            var timeSpan = document.createElement('span')
-            timeSpan.className = 'dsh-batch-archive-time'
-            timeSpan.textContent = formatTime(candidate.updatedAt)
-            row.appendChild(checkbox)
-            row.appendChild(labelSpan)
-            row.appendChild(timeSpan)
-            listContainer.appendChild(row)
-          })(candidates[c])
-        }
-        body.appendChild(listContainer)
-
-        selectAllCheckbox.addEventListener('change', function () {
-          var boxes = listContainer.querySelectorAll('input[type="checkbox"][data-session-id]')
-          for (var i = 0; i < boxes.length; i++) {
-            var sid = boxes[i].getAttribute('data-session-id')
-            boxes[i].checked = selectAllCheckbox.checked
-            var idx = selectedIds.indexOf(sid)
-            if (selectAllCheckbox.checked && idx === -1) selectedIds.push(sid)
-            if (!selectAllCheckbox.checked && idx !== -1) selectedIds.splice(idx, 1)
-          }
-          updateState()
-        })
-      }
-
-      archivePanel.appendChild(body)
-
-      var footer = document.createElement('div')
-      footer.className = 'dsh-batch-archive-footer'
-      archiveBtn = document.createElement('button')
-      archiveBtn.type = 'button'
-      archiveBtn.className = 'dsh-batch-archive-primary'
-      archiveBtn.textContent = LABELS.archiveSelected
-      archiveBtn.disabled = true
-      archiveBtn.addEventListener('click', function () {
-        if (selectedIds.length === 0) return
-        if (typeof ctx === 'undefined' || !ctx.uiWorkspace || typeof ctx.uiWorkspace.archiveSession !== 'function') {
-          window.alert(LABELS.archiveFailed + 'uiWorkspace.archiveSession not available')
-          return
-        }
-        archiveBtn.disabled = true
-        if (cancelBtn) cancelBtn.disabled = true
-        archiveBtn.textContent = LABELS.loading
-
-        var failedOnce = false
-        function archiveNext(i) {
-          if (i >= selectedIds.length) {
-            if (!failedOnce) {
-              window.alert(template(LABELS.archivedCount, { n: selectedIds.length }))
-              closeArchiveDialog()
-            } else {
-              archiveBtn.disabled = false
-              if (cancelBtn) cancelBtn.disabled = false
-              archiveBtn.textContent = LABELS.archiveSelected
-            }
-            return
-          }
-          ctx.uiWorkspace.archiveSession(selectedIds[i]).then(function () {
-            archiveNext(i + 1)
-          }).catch(function (err) {
-            failedOnce = true
-            window.alert(LABELS.archiveFailed + (err && err.message ? err.message : String(err)))
-            archiveBtn.disabled = false
-            if (cancelBtn) cancelBtn.disabled = false
-            archiveBtn.textContent = LABELS.archiveSelected
-          })
-        }
-        archiveNext(0)
-      })
-      var cancelBtn = document.createElement('button')
-      cancelBtn.type = 'button'
-      cancelBtn.className = 'dsh-batch-archive-secondary'
-      cancelBtn.textContent = LABELS.cancel
-      cancelBtn.addEventListener('click', closeArchiveDialog)
-      footer.appendChild(cancelBtn)
-      footer.appendChild(archiveBtn)
-      archivePanel.appendChild(footer)
-
-      archiveOverlay.appendChild(archivePanel)
-      document.body.appendChild(archiveOverlay)
-      updateState()
-
-      archiveOverlay.addEventListener('click', function (e) {
-        if (e.target === archiveOverlay) closeArchiveDialog()
       })
     }
 
@@ -1284,30 +1038,29 @@ window.__ModuleLoader__.load({
       deleteConfirmLayer = null
     }
 
-    // One toolbar layer at a time: the archive and migration dialogs own their
+    // One toolbar layer at a time: the delete and migration dialogs own their
     // own closers, so every new layer closes them first.
     function closeToolbarLayers() {
       closeDeleteConfirm()
-      closeArchiveDialog()
       closeMigrationDialog()
     }
 
     function layerShell(titleText) {
       var overlay = document.createElement('div')
-      overlay.className = 'dsh-batch-archive-overlay dsh-wst-layer'
+      overlay.className = 'dsh-wst-layer-overlay dsh-wst-layer'
       var panel = document.createElement('div')
-      panel.className = 'dsh-batch-archive-panel'
+      panel.className = 'dsh-wst-layer-panel'
       panel.setAttribute('role', 'dialog')
       panel.setAttribute('aria-modal', 'true')
       panel.setAttribute('aria-label', titleText)
       var header = document.createElement('div')
-      header.className = 'dsh-batch-archive-header'
+      header.className = 'dsh-wst-layer-header'
       var title = document.createElement('div')
-      title.className = 'dsh-batch-archive-title'
+      title.className = 'dsh-wst-layer-title'
       title.textContent = titleText
       var close = document.createElement('button')
       close.type = 'button'
-      close.className = 'dsh-batch-archive-close'
+      close.className = 'dsh-wst-layer-close'
       close.setAttribute('aria-label', LABELS.close)
       close.textContent = '×'
       header.appendChild(title)
@@ -1393,7 +1146,7 @@ window.__ModuleLoader__.load({
       var title = sessionTitleOf(id)
       var shell = layerShell(LABELS.deleteConfirmTitle)
       var body = document.createElement('div')
-      body.className = 'dsh-batch-archive-body'
+      body.className = 'dsh-wst-layer-body'
       var text = document.createElement('p')
       text.className = 'dsh-wst-confirm-text'
       text.textContent = template(LABELS.deleteConfirmBody, { title: title })
@@ -1714,7 +1467,6 @@ window.__ModuleLoader__.load({
 
     // ---- Menu injection ----
     var COPY_PATH_ICON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>'
-    var ARCHIVE_ICON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v13H3V8"></path><path d="M1 3h22v5H1z"></path><path d="M10 12h4"></path></svg>'
     var MIGRATE_ICON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><path d="M9 13h6"></path><path d="m13 10 3 3-3 3"></path></svg>'
 
     function makeMenuItem(ref, label, iconSvg, markerAttr, onClick, extraClass) {
@@ -1742,7 +1494,7 @@ window.__ModuleLoader__.load({
     }
 
     function injectMenuItem(menu) {
-      if (menu.querySelector('[data-dsh-copy-path-item]') && menu.querySelector('[data-dsh-batch-archive-item]') && menu.querySelector('[data-dsh-migrate-item]')) return
+      if (menu.querySelector('[data-dsh-copy-path-item]') && menu.querySelector('[data-dsh-migrate-item]')) return
       var ref = menu.querySelector('[role="menuitem"]')
       if (!ref) return
 
@@ -1762,25 +1514,12 @@ window.__ModuleLoader__.load({
         else menu.appendChild(copyPathItem)
       }
 
-      if (!menu.querySelector('[data-dsh-batch-archive-item]')) {
-        var archiveItem = makeMenuItem(ref, LABELS.batchArchive, ARCHIVE_ICON_SVG, 'data-dsh-batch-archive-item', function () {
-          openArchiveDialog()
-        })
-        if (ref.parentElement) {
-          var sibling = menu.querySelector('[data-dsh-copy-path-item]') || ref
-          if (sibling.nextSibling) ref.parentElement.insertBefore(archiveItem, sibling.nextSibling)
-          else ref.parentElement.appendChild(archiveItem)
-        } else {
-          menu.appendChild(archiveItem)
-        }
-      }
-
       if (!menu.querySelector('[data-dsh-migrate-item]')) {
         var migrateItem = makeMenuItem(ref, LABELS.migrate, MIGRATE_ICON_SVG, 'data-dsh-migrate-item', function () {
           openMigrationDialog()
         })
         if (ref.parentElement) {
-          var anchor = menu.querySelector('[data-dsh-batch-archive-item]') || menu.querySelector('[data-dsh-copy-path-item]') || ref
+          var anchor = menu.querySelector('[data-dsh-copy-path-item]') || ref
           if (anchor.nextSibling) ref.parentElement.insertBefore(migrateItem, anchor.nextSibling)
           else ref.parentElement.appendChild(migrateItem)
         } else {
@@ -1823,37 +1562,19 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // ---- Styles for the archive dialog ----
+    // ---- Shared layer styles ----
     function injectStyles() {
-      if (document.getElementById('dsh-batch-archive-styles')) return
+      if (document.getElementById('dsh-wst-styles')) return
       var style = document.createElement('style')
-      style.id = 'dsh-batch-archive-styles'
+      style.id = 'dsh-wst-styles'
       style.textContent = [
-        '.dsh-batch-archive-overlay { position: fixed; inset: 0; background: var(--dsw-alias-bg-mask-1, rgba(0,0,0,0.45)); z-index: 2147483640; display: flex; align-items: center; justify-content: center; }',
-        '.dsh-batch-archive-panel { background: var(--dsw-alias-bg-layer-2, #fff); color: var(--dsw-alias-label-primary, #1f2328); border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.1)); border-radius: 14px; box-shadow: var(--dsw-elevation-prominent, 0 10px 40px rgba(0,0,0,0.25)); width: min(480px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 48px)); display: flex; flex-direction: column; overflow: hidden; }',
-        '.dsh-batch-archive-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2, #e5e7eb); }',
-        '.dsh-batch-archive-title { font-size: 15px; font-weight: 600; line-height: 1.35; color: var(--dsw-alias-label-primary, inherit); }',
-        '.dsh-batch-archive-close { background: transparent; border: none; color: var(--dsw-alias-label-tertiary, #6b7280); font-size: 20px; line-height: 1; cursor: pointer; padding: 2px 6px; border-radius: 6px; }',
-        '.dsh-batch-archive-close:hover { color: var(--dsw-alias-label-primary, #111827); background: var(--dsw-alias-interactive-bg-hover, transparent); }',
-        '.dsh-batch-archive-body { padding: 12px 18px; overflow-y: auto; flex: 1; }',
-        '.dsh-batch-archive-empty { padding: 24px 0; text-align: center; color: var(--dsw-alias-label-secondary, #6b7280); }',
-        '.dsh-batch-archive-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-size: 13px; color: var(--dsw-alias-label-secondary, #6b7280); }',
-        '.dsh-batch-archive-selectall { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--dsw-alias-label-secondary, #374151); }',
-        '.dsh-batch-archive-selectall input[type="checkbox"] { accent-color: var(--dsw-alias-brand-primary, #2563eb); width: 14px; height: 14px; margin: 0; }',
-        '.dsh-batch-archive-status { color: var(--dsw-alias-label-tertiary, #6b7280); }',
-        '.dsh-batch-archive-list { display: flex; flex-direction: column; gap: 2px; }',
-        '.dsh-batch-archive-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; user-select: none; font-size: 13px; color: var(--dsw-alias-label-primary, inherit); }',
-        '.dsh-batch-archive-row:hover { background: var(--dsw-alias-interactive-bg-hover, #f3f4f6); }',
-        '.dsh-batch-archive-row.dsh-batch-archive-running { opacity: 0.6; }',
-        '.dsh-batch-archive-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
-        '.dsh-batch-archive-time { color: var(--dsw-alias-label-tertiary, #6b7280); font-size: 12px; flex-shrink: 0; }',
-        '.dsh-batch-archive-footer { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 18px; border-top: 1px solid var(--dsw-alias-border-l2, #e5e7eb); }',
-        '.dsh-batch-archive-primary, .dsh-batch-archive-secondary { padding: 7px 14px; border-radius: 8px; font-size: 13px; cursor: pointer; border: 1px solid transparent; }',
-        '.dsh-batch-archive-primary { background: var(--dsw-alias-button-primary-fill, #111827); color: var(--dsw-alias-label-primary-foreground, #fff); }',
-        '.dsh-batch-archive-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, #374151); }',
-        '.dsh-batch-archive-primary:disabled { opacity: 0.5; cursor: not-allowed; }',
-        '.dsh-batch-archive-secondary { background: transparent; color: var(--dsw-alias-label-secondary, #374151); border-color: var(--dsw-alias-border-l2, #d1d5db); }',
-        '.dsh-batch-archive-secondary:hover { background: var(--dsw-alias-interactive-bg-hover, #f3f4f6); }',
+        '.dsh-wst-layer-overlay { position: fixed; inset: 0; background: var(--dsw-alias-bg-mask-1, rgba(0,0,0,0.45)); z-index: 2147483640; display: flex; align-items: center; justify-content: center; }',
+        '.dsh-wst-layer-panel { background: var(--dsw-alias-bg-layer-2, #fff); color: var(--dsw-alias-label-primary, #1f2328); border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.1)); border-radius: 14px; box-shadow: var(--dsw-elevation-prominent, 0 10px 40px rgba(0,0,0,0.25)); width: min(480px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 48px)); display: flex; flex-direction: column; overflow: hidden; }',
+        '.dsh-wst-layer-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--dsw-alias-border-l2, #e5e7eb); }',
+        '.dsh-wst-layer-title { font-size: 15px; font-weight: 600; line-height: 1.35; color: var(--dsw-alias-label-primary, inherit); }',
+        '.dsh-wst-layer-close { background: transparent; border: none; color: var(--dsw-alias-label-tertiary, #6b7280); font-size: 20px; line-height: 1; cursor: pointer; padding: 2px 6px; border-radius: 6px; }',
+        '.dsh-wst-layer-close:hover { color: var(--dsw-alias-label-primary, #111827); background: var(--dsw-alias-interactive-bg-hover, transparent); }',
+        '.dsh-wst-layer-body { padding: 12px 18px; overflow-y: auto; flex: 1; }',
         '',
         '.dsh-migration-overlay { position: fixed; inset: 0; background: var(--dsw-alias-bg-mask-1, rgba(0,0,0,0.45)); z-index: 2147483641; display: flex; align-items: center; justify-content: center; }',
         '.dsh-migration-panel { background: var(--dsw-alias-bg-layer-2, #fff); color: var(--dsw-alias-label-primary, #1f2328); border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.1)); border-radius: 14px; box-shadow: var(--dsw-elevation-prominent, 0 10px 40px rgba(0,0,0,0.25)); width: min(560px, calc(100vw - 32px)); max-height: min(720px, calc(100vh - 48px)); display: flex; flex-direction: column; overflow: hidden; }',
@@ -1929,11 +1650,6 @@ window.__ModuleLoader__.load({
         closeDeleteConfirm()
         return
       }
-      if (e.key === 'Escape' && archiveOverlay) {
-        e.stopPropagation()
-        closeArchiveDialog()
-        return
-      }
       if (e.key === 'Escape' && migrationOverlay) {
         if (migrationState && migrationState.busy) return
         e.stopPropagation()
@@ -1985,9 +1701,6 @@ window.__ModuleLoader__.load({
         }
       } else {
       }
-
-      // sessions/uiWorkspace 只在批量归档弹窗中使用；快照延迟到打开弹窗时读取，
-      // 避免在 inactive context 中反复订阅、刷屏报错。
 
       // 功能一：从 user/message 事件抓取文件附件引用，供附件卡片点击打开。
       toolkitConfig()
@@ -2328,7 +2041,7 @@ window.__ModuleLoader__.load({
 
     exports.apply = apply
     // 刻意不注入 sidebarRight/conversation：它们属于可选增强服务，缺失时本插件
-    // 的既有功能（复制路径/批量归档）也必须照常工作。增强逻辑在 apply 内用
+    // 的既有功能（复制路径、迁移工作区）也必须照常工作。增强逻辑在 apply 内用
     // ctx.get() 运行时探测，拿不到就静默退化。
     exports.inject = ['workspaces', 'sessions', 'uiWorkspace']
     return module.exports

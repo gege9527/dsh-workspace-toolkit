@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![DSH Plugin](https://img.shields.io/badge/DSH-plugin-orange.svg)](https://github.com/deepseek-ai/dsh)
 
-> DSH workspace enhancement toolkit: add "Copy Workspace Path" and "Batch Archive Sessions" actions to every workspace row in the DSH sidebar.
+ > DSH workspace enhancement toolkit: add a "Copy Workspace Path" action to every workspace row in the DSH sidebar.
 >
-> DSH 工作区增强工具包：在资源管理器侧边栏的每个工作区行注入“复制工作区路径”和“批量归档会话”快捷操作。
+ > DSH 工作区增强工具包：在资源管理器侧边栏的每个工作区行注入“复制工作区路径”快捷操作。
 
 ## Features
 
@@ -14,11 +14,6 @@
   - 出现在每个 workspace 行右侧的“⋮”菜单中。
   - 从 `ctx.workspaces.list` 读取该工作区的绝对路径，调用剪贴板 API 复制到系统剪贴板。
   - 无路径或复制失败时给出提示。
-
-- **批量归档会话… / Batch Archive Sessions…**
-  - 从工作区菜单打开会话列表面板。
-  - 列出该工作区下所有非空白、未归档的会话（运行中的会话半透明显示，由用户自行决定是否归档）。
-  - 支持全选 / 取消全选、显示更新时间、顺序调用 `uiWorkspace.archiveSession(sessionId)`，单个失败即暂停并提醒，避免并发覆盖 archive set。
 
 - **迁移工作区… / Migrate Workspace…**
   - 始终出现在工作区行右侧“⋮”菜单。点击时检查该工作区路径：路径正常则提示“工作区路径正常，无需迁移”；原目录已不存在（例如用户移动了项目文件夹）才打开迁移向导。
@@ -106,12 +101,11 @@ plugins:
 1. 打开 DSH Web 客户端左侧的工作区（Workspace）侧边栏。
 2. 点击工作区行右侧的 `⋮`（Workspace actions）菜单。
 3. 选择 **复制工作区路径 / Copy Workspace Path** 即可复制该工作区的绝对路径。
-4. 选择 **批量归档会话… / Batch Archive Sessions…**，勾选需要归档的会话后点击“归档所选”。
-5. 点击自己消息里的**文件附件卡片**，右侧栏会像查看源码文件一样打开预览。
-6. 选择 **迁移工作区…**：路径正常会提示无需迁移；原目录已被移动时才进入向导。填写已存在的目标目录并先点“预检”；确认摘要后点“开始迁移”。若显示“迁移完成，无需重启”，侧边栏会在事件流更新后出现新工作区；若提示需要重启，重启 DSH 后自动完成。
-7. 在输入框**粘贴超长文本**（>2000 字符），自动转为 `.txt` 文件附件发送；附件卡片下方出现“粘贴原文至输入框”可一键还原。
-8. 发送超长文本消息后，气泡自动折叠，点“展开”查看全文。
-9. 在“显示已归档”视图中点击归档会话行：像点普通会话一样直接打开原生聊天窗口，输入框显示为禁用状态；切到其他会话后自动恢复归档。点 hover 的**删除会话**删除（需二次确认，不可恢复，按钮按当前行重新取 id）。
+ 4. 点击自己消息里的**文件附件卡片**，右侧栏会像查看源码文件一样打开预览。
+ 5. 选择 **迁移工作区…**：路径正常会提示无需迁移；原目录已被移动时才进入向导。填写已存在的目标目录并先点“预检”；确认摘要后点“开始迁移”。若显示“迁移完成，无需重启”，侧边栏会在事件流更新后出现新工作区；若提示需要重启，重启 DSH 后自动完成。
+ 6. 在输入框**粘贴超长文本**（>2000 字符），自动转为 `.txt` 文件附件发送；附件卡片下方出现“粘贴原文至输入框”可一键还原。
+ 7. 发送超长文本消息后，气泡自动折叠，点“展开”查看全文。
+ 8. 在“显示已归档”视图中点击归档会话行：像点普通会话一样直接打开原生聊天窗口，输入框显示为禁用状态；切到其他会话后自动恢复归档。点 hover 的**删除会话**删除（需二次确认，不可恢复，按钮按当前行重新取 id）。
 
 ## File Structure
 
@@ -120,7 +114,7 @@ index.js          # Host half entry: injection facts, migration HTTP API, sessio
 migration/        # Host-only migration engine: paths, zstd log rewrite, journal, registry compat, orchestration.
 sessions/         # Host-only archived-session services: local-only HTTP guard, path resolution, delete, cache/workspace eviction, read-only projection.
 test/             # node:test unit tests (run: node --test).
-client.js         # Browser half: menu injection, batch-archive dialog, migration wizard/status banner.
+ client.js         # Browser half: menu injection, migration wizard/status banner, attachment and paste helpers.
 cordis.patch.yml  # Cordis bundle patch used by DSH to load the browser plugin.
 ```
 
@@ -128,7 +122,6 @@ cordis.patch.yml  # Cordis bundle patch used by DSH to load the browser plugin.
 
 - **DOM observation**: 监听 `document.body` 下的 `[role="menu"]`，识别 workspace 菜单后注入自定义 `menuitem`。
 - **Copy path**: 从 `ctx.workspaces.list` 快照获取对应工作区的 `path`，写入系统剪贴板；不支持 Clipboard API 的环境会回退到 `document.execCommand('copy')`。
-- **Batch archive**: 打开弹窗时读取 `ctx.workspaces.list` 与 `ctx.sessions.list` 的快照，筛选出可归档会话，按顺序逐个归档。
 - **Attachment preview**: 宿主在 `webserver/index-inject` 注入 `__DSH_WORKSPACE_TOOLKIT__`（附件根目录 + 粘贴阈值）；浏览器监听 `session/event` 的 `user/message` 索引 `FileAttachmentRef`，点击附件卡片时拼 `dsh-resource://file/session/<id>/<绝对路径>` 调 `sidebarRight.openResource` 打开右侧栏预览（复用 DSH 文件查看器）。
 - **Paste-to-file**: 监听 `data-composer-input` 的 paste 事件，纯文本超阈值即 `preventDefault`，经 `conversation.createDrafts` 生成 `<首行50字符>.txt` 附件并 `conversation.input.addAttachments` 加入草稿；失败时原文回填输入框。
 - **Paste restore**: paste 转文件时把原文、草稿 id、活引用（`shell`/`conversation`）存入记录；点恢复按钮时直接用这些引用把原文 `setDraft` 回输入框并 `removeAttachment` + `releaseDraftAttachment` 释放附件（不重新解析服务，避免 inactive context 报错）。
@@ -142,9 +135,7 @@ cordis.patch.yml  # Cordis bundle patch used by DSH to load the browser plugin.
 ## Limitations
 
 - 本插件不修改 DSH core，依赖 workspace 行与菜单的 DOM 结构；若 DSH 更新后 DOM 变化，插件可能需要同步更新。
-- 批量归档弹窗基于 `ctx.workspaces.list` 和 `ctx.sessions.list` 渲染，不直接操作会话行 DOM，因此相对稳定。
 - 菜单文案基于 `navigator.language` 简单判断，无法跟随 DSH 内部语言切换。
-- 批量归档使用顺序调用以避免并发覆盖；单个失败会暂停并弹窗提示。
 - 工作区迁移依赖 DSH 当前的存储布局（Session format v4、workspace unit v2、`projectKey` 编码）。DSH 升级后需同步兼容表；免重启路径依赖未公开的 registry 索引刷新，feature-detect 失败会自动退回“重启后完成”。
 - 迁移后工作区内部 id 变化；客户端按 workspaceId 记住的临时选中状态会重置。
 - 迁移只改 DSH 会话存储，不移动项目文件；历史事件里的绝对路径保持原样。不要同时运行两个使用同一 `DSH_HOME` 的 DSH 实例。
