@@ -287,10 +287,13 @@ test('normalizes duplicate ids and bounds the request', () => {
   assert.throws(() => normalizeIds(many), /at most 200/)
 })
 
-test('reports locality violations from the Host and Origin headers', () => {
+test('reports cross-origin violations while admitting any same-origin Host', () => {
   assert.equal(localityViolation({ headers: { host: '127.0.0.1:3080' } }), null)
   assert.equal(localityViolation({ headers: { host: 'localhost:3080', origin: 'http://localhost:3080' } }), null)
-  assert.equal(localityViolation({ headers: { host: '192.168.1.5:3080' } }), 'sessions/not-local')
+  // LAN address: the host may be any private IP or name, only Origin/Host must agree.
+  assert.equal(localityViolation({ headers: { host: '192.168.1.5:3080' } }), null)
+  assert.equal(localityViolation({ headers: { host: '192.168.1.5:3080', origin: 'http://192.168.1.5:3080' } }), null)
+  assert.equal(localityViolation({ headers: { host: 'n1.local:3080', origin: 'http://n1.local:3080' } }), null)
   assert.equal(localityViolation({ headers: { host: '127.0.0.1:3080', origin: 'http://evil.test' } }), 'sessions/bad-origin')
   assert.equal(localityViolation({ headers: { host: '127.0.0.1:3080', origin: 'not a url' } }), 'sessions/bad-origin')
 })

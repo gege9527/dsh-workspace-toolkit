@@ -68,40 +68,29 @@ export function sendJson(response, statusCode, value) {
   response.end(JSON.stringify(value) + '\n')
 }
 
-/** Loopback hostnames a local DSH page is served from. */
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
-
-/** Strip an optional port from a Host header value. */
-function hostnameOf(host) {
-  if (typeof host !== 'string' || host === '') return ''
-  if (host.startsWith('[')) {
-    const close = host.indexOf(']')
-    return close === -1 ? '' : host.slice(0, close + 1)
-  }
-  const colon = host.lastIndexOf(':')
-  return colon === -1 ? host : host.slice(0, colon)
-}
-
 /**
- * Refuse anything that did not come from the local page. The web server does
- * not hand plugins the peer scope, so the plugin re-checks the two headers a
- * browser always sends.
+ * Refuse a request whose Origin belongs to a different page than the Host it
+ * was sent to. DSH is routinely reached over a LAN address
+ * (http://192.168.x.x:3080), so a hard-coded loopback allow-list refuses every
+ * archived-session call from such a page; comparing Origin against Host keeps
+ * third-party pages from driving these endpoints without any configuration or
+ * address assumptions. A request with no Origin header (curl, same-origin GET)
+ * is admitted.
  * @param request - the incoming request.
- * @returns null when the request is local, otherwise the refusal code.
+ * @returns null when the request is same-origin, otherwise the refusal code.
  */
 export function localityViolation(request) {
-  const host = request.headers && request.headers.host
-  const hostname = hostnameOf(host)
-  if (!LOOPBACK_HOSTS.has(hostname)) return 'sessions/not-local'
-  const origin = request.headers && request.headers.origin
-  if (typeof origin === 'string' && origin !== '' && origin !== 'null') {
-    let originHost
-    try {
-      originHost = new URL(origin).host
-    } catch {
-      return 'sessions/bad-origin'
-    }
-    if (originHost.toLowerCase() !== String(host).toLowerCase()) return 'sessions/bad-origin'
+  const headers = (request && request.headers) || {}
+  const origin = headers.origin
+  if (typeof origin !== 'string' || origin === '' || origin === 'null') return null
+  let originHost
+  try {
+    originHost = new URL(origin).host
+  } catch {
+    return 'sessions/bad-origin'
   }
+  const host = headers.host
+  if (typeof host !== 'string' || host === '') return 'sessions/bad-origin'
+  if (originHost.toLowerCase() !== host.toLowerCase()) return 'sessions/bad-origin'
   return null
 }
