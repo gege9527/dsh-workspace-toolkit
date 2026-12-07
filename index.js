@@ -10,6 +10,7 @@
  * Zero dependencies, no build step: plain ESM, node: builtins only.
  */
 import { join } from 'node:path'
+import { stat } from 'node:fs/promises'
 import {
   completePendingOnBoot, preflight, prepare, retryComplete, rollback, status, workspaceStatus,
 } from './migration/index.js'
@@ -75,6 +76,33 @@ async function readBody(request, limit) {
   return Buffer.concat(chunks).toString('utf8')
 }
 
+/**
+ * Workspaces with the same title whose directory is gone.
+ *
+ * The usual user path is: move the project, add a workspace at the new path,
+ * then wonder how to bring the old Sessions over. Offering the missing
+ * same-titled rows from the new workspace removes that guessing step.
+ */
+async function missingSameTitlePeers(registry, workspaceId) {
+  if (!registry || typeof registry.list !== 'function' || typeof registry.get !== 'function') return []
+  const self = registry.get(workspaceId)
+  if (self === undefined || self === null) return []
+  const peers = []
+  for (const candidate of registry.list()) {
+    if (candidate === undefined || candidate === null || candidate.id === self.id) continue
+    if (candidate.title !== self.title) continue
+    const exists = await stat(candidate.path).then(info => info.isDirectory(), () => false)
+    if (exists) continue
+    peers.push({
+      workspaceId: candidate.id,
+      title: candidate.title,
+      path: candidate.path,
+      sessionCount: Array.isArray(candidate.sessionIds) ? candidate.sessionIds.length : 0,
+    })
+  }
+  return peers
+}
+
 function planForClient(plan) {
   return {
     workspaceId: plan.workspaceId,
@@ -88,6 +116,7 @@ function planForClient(plan) {
     totalBytes: plan.totalBytes,
     completionMode: plan.completionMode,
     compat: plan.compat,
+    adoptWorkspaceId: plan.adoptWorkspaceId || null,
     sessions: plan.sessions.map(session => ({
       id: session.id,
       accounted: session.accounted,
@@ -128,9 +157,7 @@ function createHandler(services, dshHome, logger) {
         if (typeof body.targetPath !== 'string' || body.targetPath === '') {
           return json(response, 400, { ok: false, code: 'migration/bad-request', message: 'targetPath is required' })
         }
-        const result = await prepare(services, dshHome, body.workspaceId, body.targetPath, {
-          unarchive: body.unarchive === true,
-        })
+        const result = await prepare(services, dshHome, body.workspaceId, body.targetPath)
         return json(response, 200, {
           ok: true,
           action,
@@ -166,7 +193,11 @@ function createHandler(services, dshHome, logger) {
           return json(response, 400, { ok: false, code: 'migration/bad-request', message: 'workspaceId is required' })
         }
         const workspaces = await workspaceStatus(services.workspaceRegistry, body.workspaceId)
-        return json(response, 200, { ok: true, action, workspaces })
+        const self = workspaces.length === 0 ? null : workspaces[0]
+        const peers = self !== null && self.exists === true
+          ? await missingSameTitlePeers(services.workspaceRegistry, body.workspaceId)
+          : []
+        return json(response, 200, { ok: true, action, workspaces, peers })
       }
       if (action === 'status') {
         const snapshot = await status(dshHome)
@@ -206,7 +237,7 @@ function sessionErrorPayload(error) {
 async function guardSessionRequest(request, response) {
   const violation = localityViolation(request)
   if (violation !== null) {
-    sendJson(response, 403, { ok: false, code: violation, message: 'session endpoints accept local requests only' })
+    sendJson(response, 403, { ok: false, code: violation, message: 'session endpoints accept same-origin requests only' })
     return null
   }
   if (request.method !== 'POST') {

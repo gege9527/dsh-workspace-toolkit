@@ -2,9 +2,9 @@
  * Workspace-registry completion for migration.
  *
  * The registry's session-path index is populated at startup and has no public
- * refresh entry point. Inline completion therefore uses a feature-detected
- * private refresh (indexHeader or the index collections) and falls back to the
- * next Host start (boot mode) when that surface is absent or incompatible.
+ * refresh entry point. Inline completion therefore writes the private index
+ * collections directly (headers / sessionPaths / missing / invalid) and falls
+ * back to the next Host start (boot mode) when they are absent.
  */
 import { realpath } from 'node:fs/promises'
 import { writeJournal } from './journal.js'
@@ -14,9 +14,10 @@ export function detectRegistryCompat(registry) {
   if (!registry || typeof registry.list !== 'function') {
     return { inline: false, via: 'none', reason: 'workspace registry is unavailable' }
   }
-  if (typeof registry.indexHeader === 'function') {
-    return { inline: true, via: 'indexHeader', reason: 'registry.indexHeader is available' }
-  }
+  // The index collections are the only surface with a stable shape: DSH's
+  // `indexHeader` is private, takes (header, resolvedCwd), and throws when
+  // called with the header alone. Writing the maps keeps the same result
+  // without depending on that internal signature.
   if (registry.headers instanceof Map
     && registry.sessionPaths instanceof Map
     && registry.missingSessionPaths instanceof Set
@@ -37,10 +38,6 @@ export async function refreshRegistryHeader(registry, header) {
     const error = new Error(compat.reason)
     error.code = 'migration/inline-unavailable'
     throw error
-  }
-  if (compat.via === 'indexHeader') {
-    await registry.indexHeader(header)
-    return
   }
   const path = await canonicalCwd(header)
   registry.headers.set(header.id, header)
@@ -91,7 +88,11 @@ export async function completeRegistry(dshHome, registry, journal, options) {
   if (entity !== undefined) {
     const known = journal.newWorkspaceId !== null && journal.newWorkspaceId !== undefined
       && entity.id === journal.newWorkspaceId
-    if (!known && !isMarkerMatch(entity, journal)) {
+    // A workspace the user created at the new path is adopted: its id is
+    // recorded in the journal, so a retry and a boot completion both accept it.
+    const adopted = journal.adoptWorkspaceId !== null && journal.adoptWorkspaceId !== undefined
+      && entity.id === journal.adoptWorkspaceId
+    if (!known && !adopted && !isMarkerMatch(entity, journal)) {
       const error = new Error('target path is already registered as another workspace')
       error.code = 'migration/target-owned'
       throw error
@@ -109,7 +110,10 @@ export async function completeRegistry(dshHome, registry, journal, options) {
     await writeJournal(dshHome, journal)
   }
 
-  if (entity.title !== journal.workspaceTitle) {
+  // An adopted workspace keeps the name the user gave it.
+  const adoptedEntity = journal.adoptWorkspaceId !== null && journal.adoptWorkspaceId !== undefined
+    && entity.id === journal.adoptWorkspaceId
+  if (!adoptedEntity && entity.title !== journal.workspaceTitle) {
     await entity.setTitle(journal.workspaceTitle)
   }
 
@@ -127,12 +131,6 @@ export async function completeRegistry(dshHome, registry, journal, options) {
       await registry.insertBefore(entity.id, journal.workspaceId)
       await registry.delete(journal.workspaceId)
       if (options && typeof options.crash === 'function') options.crash('after-delete-old-workspace')
-    }
-  }
-
-  if (journal.options && journal.options.unarchive === true) {
-    for (const id of journal.orderedSessionIds) {
-      await registry.unarchiveSession(id)
     }
   }
 

@@ -21,7 +21,10 @@
   - 默认**免重启**：迁移会话日志目录，只改写日志首帧 header 的 `cwd`，再刷新注册表内存索引并通过公开 API 重建工作区；侧边栏经 DSH 的 `domain/changed` 事件流自动更新。
   - 不兼容当前 DSH 内部索引结构时自动降级为“重启后完成”：journal 落盘，下一次 DSH 启动时自动续跑。
   - 保留会话 id、全部事件、标题、工作区标题/顺序、会话顺序、归档/置顶状态；工作区内部 id 会变（无公开 API 可指定）。
-  - 支持完成前回滚、崩溃续跑、活动会话拒绝、格式/空间/目标占用预检。
+  - 归档状态原样迁移：归档会话仍归档，不会自动取消归档，也没有“取消归档”选项。
+  - 目标路径已有工作区时（例如用户先在新位置建了一个）**并入该工作区**，保留它现有的名称，不再以 `target-owned` 拒绝。
+  - 反过来也成立：在新位置那个工作区上点“迁移工作区…”时，若检测到同标题、目录已失效的旧工作区，会问“是否把旧会话并入当前工作区”，不用自己找旧行。
+  - 支持完成前回滚、崩溃续跑、空闲会话自动释放（只拒绝真正运行中的会话）、格式/空间预检。
   - 不移动项目文件；目标目录必须已经存在。
 
 - **删除归档会话 / Delete Archived Session**
@@ -102,7 +105,7 @@ plugins:
 2. 点击工作区行右侧的 `⋮`（Workspace actions）菜单。
 3. 选择 **复制工作区路径 / Copy Workspace Path** 即可复制该工作区的绝对路径。
  4. 点击自己消息里的**文件附件卡片**，右侧栏会像查看源码文件一样打开预览。
- 5. 选择 **迁移工作区…**：路径正常会提示无需迁移；原目录已被移动时才进入向导。填写已存在的目标目录并先点“预检”；确认摘要后点“开始迁移”。若显示“迁移完成，无需重启”，侧边栏会在事件流更新后出现新工作区；若提示需要重启，重启 DSH 后自动完成。
+ 5. 选择 **迁移工作区…**：路径正常会提示无需迁移；原目录已被移动时才进入向导。填写已存在的目标目录并先点“预检”（预检会释放空闲会话、检查格式与空间；失败的每一项都会在状态行给出中文原因）；确认摘要后点“开始迁移”。若目标目录已有工作区，摘要会提示旧会话将并入它。若显示“迁移完成，无需重启”，侧边栏会在事件流更新后出现新工作区；若提示需要重启，重启 DSH 后自动完成。
  6. 在输入框**粘贴超长文本**（>2000 字符），自动转为 `.txt` 文件附件发送；附件卡片下方出现“粘贴原文至输入框”可一键还原。
  7. 发送超长文本消息后，气泡自动折叠，点“展开”查看全文。
  8. 在“显示已归档”视图中点击归档会话行：像点普通会话一样直接打开原生聊天窗口，输入框显示为禁用状态；切到其他会话后自动恢复归档。点 hover 的**删除会话**删除（需二次确认，不可恢复，按钮按当前行重新取 id）。
@@ -112,7 +115,7 @@ plugins:
 ```text
 index.js          # Host half entry: injection facts, migration HTTP API, session delete/read API, boot recovery.
 migration/        # Host-only migration engine: paths, zstd log rewrite, journal, registry compat, orchestration.
-sessions/         # Host-only archived-session services: local-only HTTP guard, path resolution, delete, cache/workspace eviction, read-only projection.
+sessions/         # Host-only archived-session services: same-origin HTTP guard, path resolution, delete, cache/workspace eviction, read-only projection.
 test/             # node:test unit tests (run: node --test).
  client.js         # Browser half: menu injection, migration wizard/status banner, attachment and paste helpers.
 cordis.patch.yml  # Cordis bundle patch used by DSH to load the browser plugin.
@@ -125,7 +128,7 @@ cordis.patch.yml  # Cordis bundle patch used by DSH to load the browser plugin.
 - **Attachment preview**: 宿主在 `webserver/index-inject` 注入 `__DSH_WORKSPACE_TOOLKIT__`（附件根目录 + 粘贴阈值）；浏览器监听 `session/event` 的 `user/message` 索引 `FileAttachmentRef`，点击附件卡片时拼 `dsh-resource://file/session/<id>/<绝对路径>` 调 `sidebarRight.openResource` 打开右侧栏预览（复用 DSH 文件查看器）。
 - **Paste-to-file**: 监听 `data-composer-input` 的 paste 事件，纯文本超阈值即 `preventDefault`，经 `conversation.createDrafts` 生成 `<首行50字符>.txt` 附件并 `conversation.input.addAttachments` 加入草稿；失败时原文回填输入框。
 - **Paste restore**: paste 转文件时把原文、草稿 id、活引用（`shell`/`conversation`）存入记录；点恢复按钮时直接用这些引用把原文 `setDraft` 回输入框并 `removeAttachment` + `releaseDraftAttachment` 释放附件（不重新解析服务，避免 inactive context 报错）。
-- **Migration**: 预检枚举 `workspace.sessionIds` 与所有 `header.cwd === oldPath` 的日志（含 subagent 子会话），逐会话取 `sessionPersistence` 写租约、rename 目录到新 `projectKey`、只重压首帧 header 并原样拷贝其余帧。完成阶段先 `stat` 新 header 刷新 registry 私有索引（feature-detect `indexHeader` 或索引 Map），再走公开 API：`create(path, markerTitle)` → `setTitle` → 逆序 `attachSession` → `insertBefore` → `delete` 旧记录。失败或索引不可用则写 `awaiting-restart` journal，由下一次启动完成。journal 在 `<DSH_HOME>/workspace-toolkit/migrations/`。
+ - **Migration**: 预检枚举 `workspace.sessionIds` 与所有 `header.cwd === oldPath` 的日志（含 subagent 子会话），逐会话取 `sessionPersistence` 写租约、rename 目录到新 `projectKey`、只重压首帧 header 并原样拷贝其余帧。完成阶段先 `stat` 新 header 写 registry 的索引集合（`headers` / `sessionPaths`；DSH 的 `indexHeader` 是私有双参方法，不调用），再走公开 API：`create(path, markerTitle)`（目标已有工作区时改为采纳它）→ `setTitle` → 逆序 `attachSession` → `insertBefore` → `delete` 旧记录。失败或索引不可用则写 `awaiting-restart` journal，由下一次启动完成。journal 在 `<DSH_HOME>/workspace-toolkit/migrations/`。
 - **Delete archived session**: 浏览器 `POST /api/workspace-toolkit/sessions/delete`（先校验 `Host`/`Origin` 为本机，否则 403）。宿主逐 id 执行“归档校验 → `sessionPersistence.stat().location` 推导目录 → 仅运行中 Agent 拒绝 → 空闲 Agent `dispose()` 并等 Session 离场 → 删目录 → 清 `session_projcache` → `workspaceRegistry.unarchiveSession` → `WorkspaceEntity.detachSession` + 清 `headers`/`sessionPaths` 索引”；路径不自行实现 `projectKey`，并校验解析结果仍在 `<DSH_HOME>/sessions` 下。
 - **View archived session**: 浏览器临时包装 `ctx.uiWorkspace.clearArchivedCurrent` 为返回 `false`（DSH 用它清掉列表变化时仍处于归档态的当前选中），再 `uiWorkspace.openSession(id)` 复用原生 Chat；通过会话 scope 的 `conversation.blocks.set(id, { reason })` 让原生输入框进入只读态。离开时清除 block 并还原原方法。整个过程不调用 `unarchiveSession/archiveSession`，归档行与宿主状态不变。宿主仍保留 `/sessions/read` 只读诊断接口，但浏览器 UI 不再使用。
 - **Bubble collapse**: 监听 `data-chat-flow-kind="user"` 行，行总文本超 2000 时定位气泡加 `max-height` 限高 + 渐隐；按钮切换 `dsh-long-text-clamp` class 展开/收起。多轮初始扫描（400ms/1.5s/3s）+ 统一防抖 MutationObserver 覆盖历史加载与渐进渲染，按行 key 去重防重复注入。
@@ -139,10 +142,11 @@ cordis.patch.yml  # Cordis bundle patch used by DSH to load the browser plugin.
 - 工作区迁移依赖 DSH 当前的存储布局（Session format v4、workspace unit v2、`projectKey` 编码）。DSH 升级后需同步兼容表；免重启路径依赖未公开的 registry 索引刷新，feature-detect 失败会自动退回“重启后完成”。
 - 迁移后工作区内部 id 变化；客户端按 workspaceId 记住的临时选中状态会重置。
 - 迁移只改 DSH 会话存储，不移动项目文件；历史事件里的绝对路径保持原样。不要同时运行两个使用同一 `DSH_HOME` 的 DSH 实例。
-- 迁移入口始终显示，但只用于“原工作区目录已缺失”的场景；点击时路径正常会提示无需迁移，预检也会以 `migration/source-present` 拒绝，避免把正常工作的空间改指到别处。
+ - 迁移入口始终显示，但只用于“原工作区目录已缺失”的场景；点击时路径正常会提示无需迁移，预检也会以 `migration/source-present` 拒绝，避免把正常工作的空间改指到别处。
+ - 迁移前会释放空闲驻留的会话（浏览器仍留着的条目、停止后仍驻留的 Agent）；只有 Agent 真正在运行的会话会拒绝迁移，错误信息会说明是哪个状态。
 - 会话格式低于 v4 或压缩/目录布局不受支持时拒绝迁移，不做部分迁移。
 - 删除入口依赖 DSH 归档行的两个耦合点：`aria-label` 为“取消归档 / Unarchive session”的 hover 按钮，以及行的 `data-row-key="session:<id>"`。任一失配时删除/查看入口静默跳过（会话右键菜单仍可用），不会让插件抛错。
-- 两个会话路由只接受本机请求：`Host` 必须是 `localhost` / `127.0.0.1` / `[::1]`，`Origin` 若存在必须同源，否则 403。用 `--host 0.0.0.0` 暴露到局域网时这两个接口仍然不可远程调用。
+- 两个会话路由只接受同源请求：`Origin` 若存在必须与 `Host` 一致，否则 403；没有 `Origin` 的请求（curl、同源 GET）放行。不再限定 `localhost`，用局域网 IP、主机名或 Tailscale 地址访问 DSH 时删除/只读接口照常可用。
 - `index.js`/`sessions/*` 属于宿主半，升级后必须重启 DSH 才生效；只刷新页面会继续运行旧删除逻辑。客户端在删除失败且宿主 build 标记缺失时会提示“宿主插件还是旧版本，请重启 DSH”。
 - 删除绕过 `SessionPersistence` 抽象直接删文件（DSH 目前没有删除 API）；若未来 DSH 提供 `deleteSession`，把 `sessions/delete.js` 的落盘步骤替换即可。删除会先 dispose 空闲/残留 Agent，并调用 SessionStore entry 的私有 detach 清理仍驻留的 idle 会话；若目标会话正被某个客户端打开，该视图会被断开。
 - 删除后的内存清理依赖 Workspace registry 的私有索引字段（`headers`/`sessionPaths`）与 `WorkspaceEntity.detachSession`；字段改名时 `sessions/evict.js` 会跳过这一步（日志仍删掉，行可能留到刷新/重启），不会让删除整体失败。

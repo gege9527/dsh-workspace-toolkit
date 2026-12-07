@@ -63,7 +63,32 @@ window.__ModuleLoader__.load({
       migrateBytes: isZh() ? '{n} 字节' : '{n} bytes',
       migrateNoSessions: isZh() ? '该工作区没有会话，仍可迁移路径。' : 'No sessions in this workspace; the path can still be migrated.',
       migrateBlocked: isZh() ? '预检未通过：' : 'Preflight blocked: ',
-      migrateUnarchive: isZh() ? '迁移后取消归档这些会话' : 'Unarchive these sessions after migration',
+      migrateAdopt: isZh()
+        ? '目标目录已有同名工作区，迁移后旧会话并入它，名称保持不变。'
+        : 'A workspace already owns the target; migrated sessions join it and its name is kept.',
+      migrateHint: isZh() ? '填好目标目录后先点“预检”。' : 'Enter the target directory, then run Preflight.',
+      migratePeerPrompt: isZh()
+        ? '检测到旧路径下还有同名工作区「{title}」（{n} 个会话）：\n{path}\n\n把这些会话并入当前工作区吗？'
+        : 'A workspace named "{title}" still points at a missing directory ({n} sessions):\n{path}\n\nMerge those sessions into this workspace?',
+      migrateErrorCodes: {
+        'migration/workspace-not-found': isZh() ? '找不到这个工作区，刷新侧边栏后重试。' : 'Workspace not found; refresh the sidebar and retry.',
+        'migration/source-present': isZh()
+          ? '旧的工作区目录仍然存在。迁移只用于“项目已被移走”的情况，先把原目录移走再试。'
+          : 'The old workspace directory still exists. Migration is only for a moved project; move it away first.',
+        'migration/target-missing': isZh() ? '目标目录不存在，或不是目录。' : 'The target directory does not exist or is not a directory.',
+        'migration/same-path': isZh() ? '源目录和目标目录是同一个。' : 'The source and target are the same directory.',
+        'migration/sessions-active': isZh()
+          ? '有会话正在运行或被客户端打开。先停止它，并切换到别的会话后重试。'
+          : 'A session is still running or open in a client. Stop it and switch away, then retry.',
+        'migration/target-exists': isZh() ? '目标位置已有同名会话目录，可能已经迁移过。' : 'The target already holds a session directory for this id.',
+        'migration/target-owned': isZh() ? '目标路径被另一个工作区占用，且无法合并。' : 'The target path belongs to another workspace and cannot be merged.',
+        'migration/unsupported-format': isZh() ? '有会话日志格式过旧，这个版本不支持迁移。' : 'A session log uses an unsupported format version.',
+        'migration/unsupported-session': isZh() ? '有会话不属于这个工作区，无法一起迁移。' : 'A session does not belong to this workspace.',
+        'migration/pending': isZh() ? '有未完成的迁移任务，先重启 DSH 完成或回滚它。' : 'Another migration is pending; restart DSH to finish or roll it back.',
+        'migration/journal-corrupt': isZh() ? '迁移记录损坏，需要手动处理迁移目录。' : 'A migration journal is corrupt and needs manual recovery.',
+        'migration/io': isZh() ? '读写会话文件失败（磁盘空间或权限）。' : 'Reading or writing session files failed (disk space or permissions).',
+        'migration/bad-request': isZh() ? '请求参数不完整。' : 'The request is missing a required field.',
+      },
       migrateClose: isZh() ? '关闭' : 'Close',
       migratePathRequired: isZh() ? '请填写目标目录' : 'Target directory is required',
       migrateNotNeeded: isZh() ? '工作区路径正常，无需迁移' : 'Workspace path is available; no migration needed',
@@ -575,7 +600,24 @@ window.__ModuleLoader__.load({
           return
         }
         if (row.exists === true) {
-          showToast(LABELS.migrateNotNeeded)
+          var peers = (data && data.peers) || []
+          if (peers.length === 0) {
+            showToast(LABELS.migrateNotNeeded)
+            return
+          }
+          var peer = peers[0]
+          var prompt = template(LABELS.migratePeerPrompt, {
+            title: peer.title || item.title,
+            n: peer.sessionCount,
+            path: peer.path
+          })
+          if (!window.confirm(prompt)) return
+          buildMigrationDialog({
+            workspaceId: peer.workspaceId,
+            title: peer.title || item.title,
+            path: peer.path,
+            sessionIds: []
+          }, row.path)
           return
         }
         buildMigrationDialog(item)
@@ -584,7 +626,7 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function buildMigrationDialog(item) {
+    function buildMigrationDialog(item, prefillTarget) {
       closeMigrationDialog()
       migrationState = {
         workspaceId: item.workspaceId,
@@ -635,6 +677,7 @@ window.__ModuleLoader__.load({
       input.placeholder = LABELS.migrateTargetPlaceholder
       input.spellcheck = false
       input.autocomplete = 'off'
+      if (typeof prefillTarget === 'string' && prefillTarget !== '') input.value = prefillTarget
       label.appendChild(input)
       body.appendChild(label)
 
@@ -642,18 +685,9 @@ window.__ModuleLoader__.load({
       summary.className = 'dsh-migration-summary'
       body.appendChild(summary)
 
-      var options = document.createElement('label')
-      options.className = 'dsh-migration-check'
-      var unarchive = document.createElement('input')
-      unarchive.type = 'checkbox'
-      var optionsText = document.createElement('span')
-      optionsText.textContent = LABELS.migrateUnarchive
-      options.appendChild(unarchive)
-      options.appendChild(optionsText)
-      body.appendChild(options)
-
       var statusEl = document.createElement('div')
       statusEl.className = 'dsh-migration-status'
+      statusEl.textContent = LABELS.migrateHint
       body.appendChild(statusEl)
       migrationPanel.appendChild(body)
 
@@ -697,13 +731,14 @@ window.__ModuleLoader__.load({
         startBtn.disabled = busy || !migrationState || !migrationState.plan
         cancelBtn.disabled = busy
         closeBtn.disabled = busy
-        unarchive.disabled = busy
         input.disabled = busy
       }
 
       function showError(error) {
+        var detail = (error && error.message) ? error.message : String(error)
+        var hint = (error && error.code && LABELS.migrateErrorCodes[error.code]) || null
         statusEl.className = 'dsh-migration-status dsh-migration-error'
-        statusEl.textContent = (error && error.message) ? error.message : String(error)
+        statusEl.textContent = hint ? hint + '（' + detail + '）' : detail
       }
 
       function renderPlan(plan) {
@@ -715,6 +750,7 @@ window.__ModuleLoader__.load({
           mode: migrationModeLabel(plan.completionMode)
         })
         if (plan.sessionCount === 0) text += ' ' + LABELS.migrateNoSessions
+        if (plan.adoptWorkspaceId) text += ' ' + LABELS.migrateAdopt
         summary.textContent = text
       }
 
@@ -752,7 +788,6 @@ window.__ModuleLoader__.load({
           action: 'prepare',
           workspaceId: item.workspaceId,
           targetPath: migrationState.plan.newPath,
-          unarchive: unarchive.checked
         }).then(function (data) {
           migrationState.migrationId = data.migrationId
           setBusy(false)
@@ -761,7 +796,6 @@ window.__ModuleLoader__.load({
             statusEl.textContent = LABELS.migrateInlineDone
             preflightBtn.hidden = true
             startBtn.hidden = true
-            unarchive.parentNode.hidden = true
             input.disabled = true
             setTimeout(closeMigrationDialog, 1600)
             return

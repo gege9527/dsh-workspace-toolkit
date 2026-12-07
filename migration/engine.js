@@ -17,6 +17,7 @@ import {
 } from './journal.js'
 import { completeRegistry, detectRegistryCompat } from './registry.js'
 import { SESSION_FORMAT_VERSION } from './compat.js'
+import { inspectLiveSessions, releaseIdleSessions } from './release.js'
 
 const GENERATION_RE = /^session(?:\.v([1-9][0-9]*))?\.jsonl(\.zstd)?$/
 
@@ -173,31 +174,17 @@ async function enumerateSessions(ctx, workspace, oldPath, root) {
   return sessions
 }
 
-async function assertInactive(ctx, sessions) {
-  const active = []
-  for (const session of sessions) {
-    if (ctx.sessions && typeof ctx.sessions.get === 'function' && ctx.sessions.get(session.id) !== undefined) {
-      active.push({ sessionId: session.id, kind: 'live' })
-    }
+// Preflight stays side-effect free: an idle Session kept resident after its
+// Agent stopped (or restored by another owner) is not a reason to refuse — the
+// move releases it. Only a running Agent blocks here.
+function assertNoRunningSessions(ctx, sessions) {
+  const health = inspectLiveSessions(ctx, sessions.map(session => session.id))
+  if (health.running.length > 0) {
+    throw migrationError('migration/sessions-active', 'some sessions are still running; stop them and retry', {
+      activity: health.running.map(sessionId => ({ sessionId, kind: 'running' })),
+    })
   }
-  if (active.length > 0) {
-    throw migrationError('migration/sessions-active', 'some sessions are still active', { activity: active })
-  }
-  if (typeof ctx.waterfall === 'function') {
-    for (const session of sessions) {
-      const activity = await ctx.waterfall(
-        'workspace/session-activity',
-        { sessionId: session.id },
-        () => Promise.resolve([]),
-      )
-      if (Array.isArray(activity) && activity.length > 0) {
-        active.push({ sessionId: session.id, activity })
-      }
-    }
-  }
-  if (active.length > 0) {
-    throw migrationError('migration/sessions-active', 'some sessions are still active', { activity: active })
-  }
+  return health.idle.length
 }
 
 async function assertFreeSpace(sessions, root) {
@@ -265,11 +252,20 @@ export async function preflight(ctx, dshHome, workspaceId, targetPath) {
       { path: oldPath },
     )
   }
-  const newPath = await canonicalExistingDirectory(targetPath)
+  let newPath
+  try {
+    newPath = await canonicalExistingDirectory(targetPath)
+  } catch (error) {
+    throw migrationError('migration/target-missing', 'target directory does not exist or is not a directory: ' + targetPath, { path: targetPath })
+  }
   if (newPath === oldPath) throw migrationError('migration/same-path', 'source and target are the same directory')
+  // A workspace the user already created at the new path is adopted, not
+  // refused: migration merges the old Sessions into it and drops the old row.
+  let adoptWorkspaceId = null
   for (const candidate of registry.list()) {
     if (candidate.path === newPath && candidate.id !== workspace.id) {
-      throw migrationError('migration/target-owned', 'target path already belongs to another workspace', { workspaceId: candidate.id })
+      adoptWorkspaceId = candidate.id
+      break
     }
   }
   await assertNoPendingJournal(dshHome)
@@ -277,7 +273,7 @@ export async function preflight(ctx, dshHome, workspaceId, targetPath) {
   for (const session of sessions) {
     session.newDir = join(root, projectKey(newPath), encodeSegment(session.id))
   }
-  await assertInactive(ctx, sessions)
+  const idleSessionCount = assertNoRunningSessions(ctx, sessions)
   await assertFreeSpace(sessions, root)
   const compat = detectRegistryCompat(registry)
   const archivedCount = sessions.filter(session => session.archived).length
@@ -293,6 +289,9 @@ export async function preflight(ctx, dshHome, workspaceId, targetPath) {
     totalBytes: sessions.reduce((sum, session) => sum + session.sizeBytes, 0),
     completionMode: compat.inline ? 'inline' : 'boot',
     compat,
+    adoptWorkspaceId,
+    // Idle Sessions are released right before the move; reported for diagnostics.
+    idleSessionCount,
     sessions,
   }
 }
@@ -306,6 +305,7 @@ function createJournal(plan) {
     state: 'prepared',
     completionMode: plan.completionMode,
     workspaceId: plan.workspaceId,
+    adoptWorkspaceId: plan.adoptWorkspaceId || null,
     workspaceTitle: plan.workspaceTitle,
     oldPath: plan.oldPath,
     newPath: plan.newPath,
@@ -313,7 +313,6 @@ function createJournal(plan) {
     newWorkspaceId: null,
     registryStarted: false,
     orderedSessionIds: plan.sessions.filter(session => session.accounted).map(session => session.id),
-    options: { unarchive: false },
     sessions: plan.sessions.map(session => ({
       id: session.id,
       accounted: session.accounted,
@@ -347,7 +346,8 @@ async function prepareOneSession(ctx, dshHome, journal, session) {
     throw migrationError('migration/busy', 'cannot acquire the session write lease for ' + session.id + ': ' + String(error && error.message ? error.message : error), { sessionId: session.id })
   }
   try {
-    if (ctx.sessions && typeof ctx.sessions.get === 'function' && ctx.sessions.get(session.id) !== undefined) {
+    const idle = await releaseIdleSessions(ctx, [session.id])
+    if (idle.running.length > 0 || idle.stillOpen.length > 0) {
       throw migrationError('migration/sessions-active', 'session became live during migration', { sessionId: session.id })
     }
     const oldExists = await stat(session.oldDir).then(() => true, () => false)
@@ -458,7 +458,12 @@ export async function prepare(ctx, dshHome, workspaceId, targetPath, options) {
   let journal = null
   try {
     journal = createJournal(plan)
-    if (options && options.unarchive === true) journal.options.unarchive = true
+    const idle = await releaseIdleSessions(ctx, plan.sessions.map(session => session.id))
+    if (idle.running.length > 0 || idle.stillOpen.length > 0) {
+      throw migrationError('migration/sessions-active', 'some sessions became active before the move started', {
+        activity: [...idle.running, ...idle.stillOpen].map(sessionId => ({ sessionId })),
+      })
+    }
     await writeJournal(dshHome, journal)
     try {
       const snapshot = await snapshotRegistry(dshHome, journal, {
